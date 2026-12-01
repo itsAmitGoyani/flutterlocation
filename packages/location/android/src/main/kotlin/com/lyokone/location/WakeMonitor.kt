@@ -83,6 +83,18 @@ internal object WakeMonitor {
     /** A delivered fix moves the leash at most this often: during a drive the fixes come every second. */
     private const val LEASH_RECENTRE_MIN_INTERVAL_MS = 30_000L
 
+    /**
+     * The rest after which the leash reports DWELL. Play services keeps one
+     * state per geofence id, also through a replace, and sends a transition
+     * only when the filter has it and it changes that state. An EXIT-only
+     * leash never stored "inside", so after its first exit Play services
+     * dropped every departure as "already in state" (Mi 11i, 2026-12-01). DWELL
+     * stores "inside" after a rest, so the next departure sends its EXIT. A
+     * moving car does not stay this long in the circle, so a drive gets no
+     * extra event. Life360 uses the same delay. Each replace starts it again.
+     */
+    private const val LEASH_DWELL_MS = 120_000
+
     private const val DEFAULT_HEARTBEAT_MS = 300_000L
     private const val MIN_HEARTBEAT_MS = 60_000L
     private const val DEFAULT_DRIVE_SPEED_MPS = 6.7f
@@ -309,11 +321,12 @@ internal object WakeMonitor {
     }
 
     /**
-     * One geofence under one id: a new centre replaces the old one. A phone
-     * that is already outside the new circle gets its exit at once, so a
-     * stale centre can never leave the leash without an exit. The centre is
-     * kept whatever the result (a later add uses it); [KEY_LEASH_OK] says
-     * whether Play services holds it.
+     * One geofence under one id: a new centre replaces the old one, and the
+     * stored state of the id stays ([LEASH_DWELL_MS]). A phone that is
+     * already outside the new circle gets its exit at once, unless the
+     * stored state is already "outside". The centre is kept whatever the
+     * result (a later add uses it); [KEY_LEASH_OK] says whether Play
+     * services holds it.
      */
     fun setLeash(
         context: Context,
@@ -332,7 +345,8 @@ internal object WakeMonitor {
                 .setRequestId(LEASH_ID)
                 .setCircularRegion(latitude, longitude, LEASH_RADIUS_M)
                 .setExpirationDuration(Geofence.NEVER_EXPIRE)
-                .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_EXIT)
+                .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_EXIT or Geofence.GEOFENCE_TRANSITION_DWELL)
+                .setLoiteringDelay(LEASH_DWELL_MS)
                 .build()
         val request =
             GeofencingRequest.Builder()

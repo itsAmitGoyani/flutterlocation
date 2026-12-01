@@ -91,6 +91,12 @@ class WakeReceiver : BroadcastReceiver() {
             if (event.errorCode == GeofenceStatusCodes.GEOFENCE_NOT_AVAILABLE) WakeMonitor.onLeashLost(app)
             return finish()
         }
+        if (event.geofenceTransition == Geofence.GEOFENCE_TRANSITION_DWELL) {
+            // DWELL only stores "inside" in Play services, so the next
+            // departure sends its EXIT (WakeMonitor.LEASH_DWELL_MS).
+            Log.i(TAG, "Leash dwell: the next exit can fire.")
+            return finish()
+        }
         if (event.geofenceTransition != Geofence.GEOFENCE_TRANSITION_EXIT) return finish()
         val location = event.triggeringLocation
         if (FlutterLocationService.isForegroundNow()) {
