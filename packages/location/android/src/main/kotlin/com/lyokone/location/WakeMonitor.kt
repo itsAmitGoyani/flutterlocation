@@ -91,9 +91,22 @@ internal object WakeMonitor {
      * dropped every departure as "already in state" (Mi 11i, 2026-12-01). DWELL
      * stores "inside" after a rest, so the next departure sends its EXIT. A
      * moving car does not stay this long in the circle, so a drive gets no
-     * extra event. Life360 uses the same delay. Each replace starts it again.
+     * extra event. Life360 uses the same delay. Each replace starts it again,
+     * and Play services sends no DWELL while the stored state is "outside"
+     * ([KEY_LEASH_EXITED]).
      */
     private const val LEASH_DWELL_MS = 120_000
+
+    /**
+     * Set when a leash EXIT reached the app. The stored state is then
+     * "outside", and Play services sends no DWELL for that id, also after a
+     * replace (Mi 11i, 2026-12-01: 8 min at rest after an exit, no DWELL). So
+     * the next move outside a drive removes the leash and adds it new, with
+     * no stored state, as Life360 does after each exit. A DWELL clears it.
+     * Absent counts as set: the first move after an update resets a leash
+     * that an older build left "outside".
+     */
+    private const val KEY_LEASH_EXITED = "wake_leash_exited"
 
     private const val DEFAULT_HEARTBEAT_MS = 300_000L
     private const val MIN_HEARTBEAT_MS = 60_000L
@@ -320,13 +333,24 @@ internal object WakeMonitor {
         setLeash(context, location.latitude, location.longitude)
     }
 
+    /** A leash EXIT reached the app: the next move outside a drive adds the leash new ([KEY_LEASH_EXITED]). */
+    fun onLeashExit(context: Context) {
+        prefs(context).edit().putBoolean(KEY_LEASH_EXITED, true).apply()
+    }
+
+    /** A leash DWELL reached the app: Play services stores "inside", and a replace keeps it. */
+    fun onLeashDwell(context: Context) {
+        prefs(context).edit().putBoolean(KEY_LEASH_EXITED, false).apply()
+    }
+
     /**
-     * One geofence under one id: a new centre replaces the old one, and the
-     * stored state of the id stays ([LEASH_DWELL_MS]). A phone that is
-     * already outside the new circle gets its exit at once, unless the
-     * stored state is already "outside". The centre is kept whatever the
-     * result (a later add uses it); [KEY_LEASH_OK] says whether Play
-     * services holds it.
+     * One geofence under one id: a new centre replaces the old one, and a
+     * replace keeps the stored state of the id ([LEASH_DWELL_MS]). After an
+     * exit, the first move outside a drive removes the leash and adds it new
+     * instead ([KEY_LEASH_EXITED]). A phone that is already outside the new
+     * circle gets its exit at once, unless the stored state is already
+     * "outside". The centre is kept whatever the result (a later add uses
+     * it); [KEY_LEASH_OK] says whether Play services holds it.
      */
     fun setLeash(
         context: Context,
@@ -353,10 +377,32 @@ internal object WakeMonitor {
                 .setInitialTrigger(GeofencingRequest.INITIAL_TRIGGER_EXIT)
                 .addGeofence(geofence)
                 .build()
+        // In a drive a move stays a replace: the stored "outside" then drops
+        // the exit of each new circle, so a drive gets no chain of events.
+        val fresh = prefs(app).getBoolean(KEY_LEASH_EXITED, true) && !FlutterLocationService.isForegroundNow()
+        if (!fresh) return addLeash(app, request, fresh = false)
+        prefs(app).edit().putBoolean(KEY_LEASH_OK, false).apply()
+        LocationServices.getGeofencingClient(app)
+            .removeGeofences(listOf(LEASH_ID))
+            .addOnCompleteListener { addLeash(app, request, fresh = true) }
+    }
+
+    private fun addLeash(
+        app: Context,
+        request: GeofencingRequest,
+        fresh: Boolean,
+    ) {
         try {
             LocationServices.getGeofencingClient(app)
                 .addGeofences(request, pendingIntent(app, ACTION_GEOFENCE, RC_GEOFENCE, mutable = true))
-                .addOnSuccessListener { prefs(app).edit().putBoolean(KEY_LEASH_OK, true).apply() }
+                .addOnSuccessListener {
+                    val edit = prefs(app).edit().putBoolean(KEY_LEASH_OK, true)
+                    if (fresh) {
+                        Log.i(TAG, "Leash added new: Play services holds no stored state for it.")
+                        edit.putBoolean(KEY_LEASH_EXITED, false)
+                    }
+                    edit.apply()
+                }
                 .addOnFailureListener {
                     Log.w(TAG, "The leash geofence was not added.", it)
                     prefs(app).edit().putBoolean(KEY_LEASH_OK, false).apply()
