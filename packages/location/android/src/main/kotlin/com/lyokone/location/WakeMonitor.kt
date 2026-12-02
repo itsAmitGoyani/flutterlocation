@@ -91,20 +91,24 @@ internal object WakeMonitor {
      * dropped every departure as "already in state" (Mi 11i, 2026-12-01). DWELL
      * stores "inside" after a rest, so the next departure sends its EXIT. A
      * moving car does not stay this long in the circle, so a drive gets no
-     * extra event. Life360 uses the same delay. Each replace starts it again,
-     * and Play services sends no DWELL while the stored state is "outside"
-     * ([KEY_LEASH_EXITED]).
+     * extra event. Life360 uses the same delay. A DWELL also comes when the
+     * stored state is "outside", after Play services reads a location inside
+     * the circle. At rest it reads about every 5 min, so a DWELL after a walk
+     * took about 10 min; while the drive service ran, it came at each stop
+     * before the drive ended (Mi 11i, 2026-12-01 and 12-02).
      */
     private const val LEASH_DWELL_MS = 120_000
 
     /**
      * Set when a leash EXIT reached the app. The stored state is then
-     * "outside", and Play services sends no DWELL for that id, also after a
-     * replace (Mi 11i, 2026-12-01: 8 min at rest after an exit, no DWELL). So
-     * the next move outside a drive removes the leash and adds it new, with
-     * no stored state, as Life360 does after each exit. A DWELL clears it.
-     * Absent counts as set: the first move after an update resets a leash
-     * that an older build left "outside".
+     * "outside" until a DWELL, and at rest that can take about 10 min
+     * ([LEASH_DWELL_MS]): a departure in that time sends no EXIT. So the next
+     * move outside a drive removes the leash and adds it new, with no stored
+     * state, as Life360 does after each exit. The next departure then sends
+     * its EXIT with no DWELL first, and a slow start whose first fix lacked
+     * car speed gets a second EXIT. A DWELL clears it. Absent counts as set:
+     * the first move after an update resets a leash that an older build left
+     * "outside".
      */
     private const val KEY_LEASH_EXITED = "wake_leash_exited"
 
