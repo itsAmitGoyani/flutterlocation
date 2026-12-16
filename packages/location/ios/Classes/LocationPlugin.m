@@ -44,6 +44,12 @@
 // Ordinary updates the plugin started by itself at a relaunch, before Dart listens.
 @property(assign, nonatomic) BOOL keepAliveUpdates;
 @property(strong, nonatomic) NSTimer *dartWatchdog;
+// When the keep-alive of this wake began, and the points it collected for
+// Dart since then (4.23, see takeEarlyFixes).
+@property(strong, nonatomic) NSDate *keepAliveStart;
+@property(strong, nonatomic) NSMutableArray<NSDictionary *> *earlyFixes;
+// The newest position that went to Dart (see noteExitWhileListening).
+@property(strong, nonatomic) CLLocation *lastDelivered;
 // When the leash last moved: a delivered fix moves it at most every
 // kLeashRecenterMinIntervalSeconds, since a drive delivers one each second.
 @property(assign, nonatomic) NSTimeInterval lastLeashMoveAt;
@@ -84,16 +90,30 @@ static NSString *const kRelaunchArmedKey = @"lyokone_location_relaunch_armed";
 static NSString *const kLeashLatitudeKey = @"lyokone_location_leash_lat";
 static NSString *const kLeashLongitudeKey = @"lyokone_location_leash_lng";
 static NSString *const kLeashIdentifier = @"lyokone.location.leash";
-// Region monitoring is reliable from about 100 m; the leash moves with the
-// phone, so a small radius costs nothing while the app is alive.
-static const CLLocationDistance kLeashRadiusMeters = 150.0;
-static const CLLocationDistance kLeashRecenterMeters = 75.0;
+// The smallest radius that region monitoring reports reliably, on both
+// platforms (4.23; it was 150 m): a drive is recorded from the exit on, so
+// each metre here is a metre of its route that is not recorded. The small
+// circle needs an exact centre: Dart gives the rest place
+// (setRelaunchMonitoring), and a delivered fix moves the centre only when it
+// lies this far from it beyond its own error.
+static const CLLocationDistance kLeashRadiusMeters = 100.0;
+static const CLLocationDistance kLeashRecenterMeters = 50.0;
 static const CLLocationAccuracy kLeashMaxAccuracyMeters = 200.0;
 static const NSTimeInterval kLeashRecenterMinIntervalSeconds = 30.0;
 // How long a relaunched process keeps its own updates before it decides the
 // Dart side never came. The Dart launch waits up to 20 s for Remote Config
 // on such a launch, and then starts the share.
 static const NSTimeInterval kDartWatchdogSeconds = 90.0;
+// The points of a wake that wait for Dart: one each second until the
+// watchdog, and some room.
+static const NSUInteger kEarlyFixesMax = 120;
+// How old the last known position may be when an exit or a wake hands it
+// over. At an exit it is the position that iOS judged the exit by, so it
+// lies nearer to the place the phone left than the first new one.
+static const NSTimeInterval kEarlyFixMaxAgeSeconds = 30.0;
+// A stream that delivered within this time runs: an exit has nothing to
+// start.
+static const NSTimeInterval kStreamRunsSeconds = 10.0;
 // The longest a one-shot read keeps the best accuracy without a fix.
 static const NSTimeInterval kOneShotAccuracySeconds = 30.0;
 
@@ -431,6 +451,12 @@ static BOOL refreshRegistered = NO;
   } else if ([call.method isEqualToString:@"getCurrentFix"]) {
     // Android only: the wakes that need it run on Android.
     result(nil);
+  } else if ([call.method isEqualToString:@"takeEarlyFixes"]) {
+#if TARGET_OS_IOS
+    result([self takeEarlyFixes]);
+#else
+    result(@[]);
+#endif
   } else if ([call.method isEqualToString:@"wasLaunchedByLocationEvent"]) {
 #if TARGET_OS_IOS
     result(self.launchedForLocation || self.launchedForRefresh ||
@@ -649,7 +675,16 @@ static BOOL refreshRegistered = NO;
 #if TARGET_OS_IOS
   // Dart owns the updates from here: a relaunch's keep-alive is handed over.
   [self cancelDartWatchdog];
-  self.keepAliveUpdates = NO;
+  if (self.keepAliveUpdates) {
+    self.keepAliveUpdates = NO;
+    // These updates run already: only their first delivery can be the last
+    // known position, and each one after it is new.
+    self.waitNextLocation = MAX(self.waitNextLocation - 1, 0);
+    // The points that came after Dart took the early ones.
+    for (NSDictionary *fix in [self takeEarlyFixes]) {
+      events(fix);
+    }
+  }
 #endif
 
   if ([self isPermissionGranted]) {
@@ -667,31 +702,13 @@ static BOOL refreshRegistered = NO;
   return nil;
 }
 
-#pragma mark - CLLocationManagerDelegate Methods
-
-- (void)locationManager:(CLLocationManager *)manager
-     didUpdateLocations:(NSArray<CLLocation *> *)locations {
-#if TARGET_OS_IOS
-  if (!self.flutterListening && !self.keepAliveUpdates &&
-      !self.locationWanted) {
-    // No updates of ours run, so this is a significant-change delivery: a
-    // relaunch or a wake for it.
-    [self noteMonitorEvent];
-  }
-#endif
-  if (self.waitNextLocation > 0) {
-    self.waitNextLocation -= 1;
-    return;
-  }
-  CLLocation *location = locations.lastObject;
-#if TARGET_OS_IOS
-  [self recenterLeashIfNeeded:location];
-#endif
-
+// One position in the shape that the Dart stream delivers.
+- (NSDictionary<NSString *, NSNumber *> *)dictionaryForLocation:
+    (CLLocation *)location {
   NSTimeInterval timeInSeconds = [location.timestamp timeIntervalSince1970];
   BOOL superiorToIos10 =
       [UIDevice currentDevice].systemVersion.floatValue >= 10;
-  NSDictionary<NSString *, NSNumber *> *coordinatesDict = @{
+  return @{
     @"latitude" : @(location.coordinate.latitude),
     @"longitude" : @(location.coordinate.longitude),
     @"accuracy" : @(location.horizontalAccuracy),
@@ -703,6 +720,34 @@ static BOOL refreshRegistered = NO;
     @"time" :
         @(((double)timeInSeconds) * 1000.0) // in milliseconds since the epoch
   };
+}
+
+#pragma mark - CLLocationManagerDelegate Methods
+
+- (void)locationManager:(CLLocationManager *)manager
+     didUpdateLocations:(NSArray<CLLocation *> *)locations {
+#if TARGET_OS_IOS
+  if (!self.flutterListening && !self.keepAliveUpdates &&
+      !self.locationWanted) {
+    // No updates of ours run, so this is a significant-change delivery: a
+    // relaunch or a wake for it.
+    [self noteMonitorEvent];
+  }
+  if (self.keepAliveUpdates) {
+    [self keepEarlyFixes:locations];
+  }
+#endif
+  if (self.waitNextLocation > 0) {
+    self.waitNextLocation -= 1;
+    return;
+  }
+  CLLocation *location = locations.lastObject;
+#if TARGET_OS_IOS
+  [self recenterLeashIfNeeded:location];
+#endif
+
+  NSDictionary<NSString *, NSNumber *> *coordinatesDict =
+      [self dictionaryForLocation:location];
 
   if (self.locationWanted) {
     self.locationWanted = NO;
@@ -710,6 +755,7 @@ static BOOL refreshRegistered = NO;
     [self restoreAccuracyAfterOneShot];
   }
   if (self.flutterListening) {
+    self.lastDelivered = location;
     self.flutterEventSink(coordinatesDict);
   } else if (!self.keepAliveUpdates) {
     // A relaunch's own updates stay on until Dart listens or the watchdog
@@ -857,7 +903,9 @@ static BOOL refreshRegistered = NO;
   CLCircularRegion *monitored = [self monitoredLeash];
   if (monitored != nil) {
     // The system kept the leash: keep it, with its exit state. Registering
-    // it again at the same centre could drop an exit that is on its way.
+    // it again at the same centre could drop an exit that is on its way. A
+    // leash with the radius of an older build stays too, until the system
+    // says that the phone is inside it (see didDetermineState).
     self.leash = monitored;
   } else {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -908,6 +956,7 @@ static BOOL refreshRegistered = NO;
   [self cancelDartWatchdog];
   if (self.keepAliveUpdates) {
     self.keepAliveUpdates = NO;
+    self.earlyFixes = nil;
     if (!self.flutterListening) {
       [manager stopUpdatingLocation];
       self.waitNextLocation = 2;
@@ -940,6 +989,11 @@ static BOOL refreshRegistered = NO;
   }
 }
 
+- (CLLocationDistance)leashRadius {
+  return MIN(kLeashRadiusMeters,
+             self.clLocationManager.maximumRegionMonitoringDistance);
+}
+
 // One region under one identifier: a new centre replaces the old region.
 - (void)setLeashAt:(CLLocationCoordinate2D)centre {
   if (!CLLocationCoordinate2DIsValid(centre)) {
@@ -950,11 +1004,9 @@ static BOOL refreshRegistered = NO;
     return;
   }
   CLLocationManager *manager = self.clLocationManager;
-  CLLocationDistance radius =
-      MIN(kLeashRadiusMeters, manager.maximumRegionMonitoringDistance);
   CLCircularRegion *region =
       [[CLCircularRegion alloc] initWithCenter:centre
-                                        radius:radius
+                                        radius:[self leashRadius]
                                     identifier:kLeashIdentifier];
   region.notifyOnEntry = NO;
   region.notifyOnExit = YES;
@@ -975,12 +1027,16 @@ static BOOL refreshRegistered = NO;
       kLeashRecenterMinIntervalSeconds) {
     return;
   }
-  [self moveLeashTo:location];
+  // Only a move that the fix can prove: at rest the positions wander by
+  // their own error, and the centre would wander with them.
+  [self moveLeashTo:location error:MAX(location.horizontalAccuracy, 0)];
 }
 
-// Moves the leash to a usable fix beyond the re-centre distance, with no
-// time limit: an exit must move it at once.
-- (void)moveLeashTo:(CLLocation *)location {
+// Moves the leash to a usable fix that lies the re-centre distance and
+// [error] from the centre, with no time limit: an exit must move it at
+// once, and it proves the move by itself ([error] 0).
+- (void)moveLeashTo:(CLLocation *)location
+              error:(CLLocationAccuracy)error {
   if (!self.relaunchArmed || location == nil) {
     return;
   }
@@ -993,7 +1049,8 @@ static BOOL refreshRegistered = NO;
     CLLocation *centre =
         [[CLLocation alloc] initWithLatitude:leash.center.latitude
                                    longitude:leash.center.longitude];
-    if ([location distanceFromLocation:centre] < kLeashRecenterMeters) {
+    if ([location distanceFromLocation:centre] - error <
+        kLeashRecenterMeters) {
       return;
     }
   }
@@ -1025,8 +1082,76 @@ static BOOL refreshRegistered = NO;
     self.keepAliveOnUnlock = YES;
     return;
   }
+  NSLog(@"[Location] a location event woke the app: updates on, Dart does not "
+        @"listen yet");
   [self startKeepAliveUpdates];
   [self.channel invokeMethod:@"onLocationLaunch" arguments:nil];
+}
+
+// A leash exit while Dart listens (4.23): the app lives, and after some
+// minutes at rest its stream runs at a coarse accuracy with a distance
+// filter. iOS pauses a backgrounded app with such a stream, so the next
+// position came only with a significant change, some hundred metres later.
+// The exit itself wakes the app, so it starts the updates again, hands over
+// the position that iOS has now, and tells Dart, which asks for the GPS.
+// Nothing happens in the foreground, and nothing while the stream delivers:
+// a drive leaves its leash again and again.
+- (void)noteExitWhileListening {
+  if (!self.relaunchArmed || ![self isAlwaysAuthorized] ||
+      UIApplication.sharedApplication.applicationState !=
+          UIApplicationStateBackground) {
+    return;
+  }
+  CLLocation *last = self.lastDelivered;
+  if (last != nil &&
+      -[last.timestamp timeIntervalSinceNow] < kStreamRunsSeconds) {
+    return;
+  }
+  NSLog(@"[Location] leash exit while Dart listens: updates on");
+  [self holdBackgroundTimeForReport];
+  [self.clLocationManager startUpdatingLocation];
+  CLLocation *here = self.clLocationManager.location;
+  if (here != nil && here.horizontalAccuracy >= 0 &&
+      -[here.timestamp timeIntervalSinceNow] <= kEarlyFixMaxAgeSeconds) {
+    self.lastDelivered = here;
+    self.flutterEventSink([self dictionaryForLocation:here]);
+  }
+  [self.channel invokeMethod:@"onLeashExit" arguments:nil];
+}
+
+// The points of the keep-alive (4.23). Dart needs seconds to start after a
+// wake, and the plugin dropped every point of that time, so the route of a
+// drive began that much later. They wait here until Dart takes them, or
+// until the watchdog ends the keep-alive. [locations] can begin with the
+// last known position: it counts when it is fresh.
+- (void)keepEarlyFixes:(NSArray<CLLocation *> *)locations {
+  for (CLLocation *location in locations) {
+    if (location.horizontalAccuracy < 0 ||
+        self.earlyFixes.count >= kEarlyFixesMax ||
+        [self.keepAliveStart timeIntervalSinceDate:location.timestamp] >
+            kEarlyFixMaxAgeSeconds) {
+      continue;
+    }
+    if (self.earlyFixes.count == 0) {
+      NSLog(@"[Location] first point of the wake after %.1f s, accuracy %.0f m",
+            -[self.keepAliveStart timeIntervalSinceNow],
+            location.horizontalAccuracy);
+    }
+    [self.earlyFixes addObject:[self dictionaryForLocation:location]];
+  }
+}
+
+// Hands the early points over, oldest first, and forgets them. The updates
+// go on: what comes before Dart listens goes out when it does.
+- (NSArray<NSDictionary *> *)takeEarlyFixes {
+  NSArray<NSDictionary *> *fixes = [self.earlyFixes copy] ?: @[];
+  [self.earlyFixes removeAllObjects];
+  if (fixes.count > 0) {
+    NSLog(@"[Location] Dart takes %lu early points, %.1f s after the wake",
+          (unsigned long)fixes.count,
+          -[self.keepAliveStart timeIntervalSinceNow]);
+  }
+  return fixes;
 }
 
 - (void)protectedDataDidBecomeAvailable:(NSNotification *)notification {
@@ -1062,6 +1187,8 @@ static BOOL refreshRegistered = NO;
     manager.showsBackgroundLocationIndicator = NO;
   }
   manager.pausesLocationUpdatesAutomatically = NO;
+  self.keepAliveStart = [NSDate date];
+  self.earlyFixes = [NSMutableArray array];
   self.keepAliveUpdates = YES;
   [manager startUpdatingLocation];
   [self cancelDartWatchdog];
@@ -1080,6 +1207,7 @@ static BOOL refreshRegistered = NO;
     return;
   }
   self.keepAliveUpdates = NO;
+  self.earlyFixes = nil;
   [self.clLocationManager stopUpdatingLocation];
   self.waitNextLocation = 2;
 }
@@ -1146,8 +1274,12 @@ static BOOL refreshRegistered = NO;
   }
   // The wake itself is the value. Re-centre where the system says the
   // phone is now, so the next exit is a real move.
-  [self noteMonitorEvent];
-  [self moveLeashTo:manager.location];
+  if (self.flutterListening) {
+    [self noteExitWhileListening];
+  } else {
+    [self noteMonitorEvent];
+  }
+  [self moveLeashTo:manager.location error:0];
 }
 
 - (void)locationManager:(CLLocationManager *)manager
@@ -1158,7 +1290,16 @@ static BOOL refreshRegistered = NO;
   }
   // A kept leash the phone already left fires no exit: move it.
   if (state == CLRegionStateOutside) {
-    [self moveLeashTo:manager.location];
+    [self moveLeashTo:manager.location error:0];
+  } else if (state == CLRegionStateInside && self.leash != nil &&
+             self.leash.radius > [self leashRadius] + 1) {
+    // An app update kept the wider leash of an older build (4.23). The phone
+    // is inside it, so no exit is on its way: the same centre takes the
+    // radius of this build. The phone can stand between the two circles,
+    // and the new leash then fires no exit either: ask once more.
+    NSLog(@"[Location] the leash takes the radius of this build");
+    [self setLeashAt:self.leash.center];
+    [manager requestStateForRegion:self.leash];
   }
 }
 
@@ -1275,8 +1416,10 @@ static BOOL refreshRegistered = NO;
 
 // A backgrounded app that hears of a lost switch or grant loses its
 // location updates too, and iOS would suspend it before Dart's status
-// report leaves. Each change holds kReportHoldSeconds afresh: the new hold
-// starts before the old one ends, so the time never drops to zero between.
+// report leaves. A leash exit holds the same time, until the updates that
+// Dart asks for run (4.23). Each change holds kReportHoldSeconds afresh: the
+// new hold starts before the old one ends, so the time never drops to zero
+// between.
 - (void)holdBackgroundTimeForReport {
   UIApplication *application = UIApplication.sharedApplication;
   if (application.applicationState != UIApplicationStateBackground) {

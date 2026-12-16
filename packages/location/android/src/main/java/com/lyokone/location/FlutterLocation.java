@@ -15,6 +15,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.util.SparseArray;
 
@@ -31,6 +32,7 @@ import com.google.android.gms.location.LocationResult;
 import com.google.android.gms.location.LocationServices;
 import com.google.android.gms.location.LocationSettingsRequest;
 import com.google.android.gms.location.LocationSettingsStatusCodes;
+import com.google.android.gms.location.Priority;
 import com.google.android.gms.location.SettingsClient;
 
 import io.flutter.plugin.common.EventChannel.EventSink;
@@ -38,7 +40,9 @@ import io.flutter.plugin.common.MethodChannel.Result;
 import io.flutter.plugin.common.PluginRegistry;
 import org.jetbrains.annotations.NotNull;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 
 public class FlutterLocation
         implements PluginRegistry.RequestPermissionsResultListener, PluginRegistry.ActivityResultListener {
@@ -70,6 +74,20 @@ public class FlutterLocation
 
     /** Written on the NMEA thread, read on the location callback's thread. */
     private volatile Double mLastMslAltitude;
+
+    /** The early points that wait for Dart: one each second of the service's three minutes, and some room. */
+    private static final int EARLY_FIXES_MAX = 240;
+
+    /** How old the first early point may be: the position of the drive signal itself lies nearest to the place the phone left. */
+    private static final long EARLY_FIX_MAX_AGE_MS = 30_000L;
+
+    /** The points of a drive start that Dart does not listen to yet (AutoLNK fork, 4.23). Main thread. */
+    private final List<HashMap<String, Object>> mEarlyFixes = new ArrayList<>();
+    private final Handler mMainHandler = new Handler(Looper.getMainLooper());
+    private final Runnable mEarlyEnd = this::endEarlyUpdates;
+    private LocationCallback mEarlyCallback;
+    private long mEarlyStartedAt;
+    private boolean mEarlyFirstLogged;
 
     // Parameters of the request
     private long updateIntervalMilliseconds = 5000;
@@ -128,6 +146,7 @@ public class FlutterLocation
 
     /** Releases what the constructor and the stream took; the service calls it from {@code onDestroy}. */
     void dispose() {
+        endEarlyUpdates();
         onConsumerGone();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             detachNmeaListener();
@@ -320,60 +339,12 @@ public class FlutterLocation
             public void onLocationResult(LocationResult locationResult) {
                 super.onLocationResult(locationResult);
                 Location location = locationResult.getLastLocation();
-                if (location != null) {
-                    // The leash follows the phone while fixes flow (AutoLNK fork).
-                    WakeMonitor.onFix(applicationContext, location);
+                if (location == null) {
+                    return;
                 }
-                HashMap<String, Object> loc = new HashMap<>();
-                loc.put("latitude", location.getLatitude());
-                loc.put("longitude", location.getLongitude());
-                loc.put("accuracy", (double) location.getAccuracy());
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    loc.put("verticalAccuracy", (double) location.getVerticalAccuracyMeters());
-                    loc.put("headingAccuracy", (double) location.getBearingAccuracyDegrees());
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    loc.put("elapsedRealtimeUncertaintyNanos", (double) location.getElapsedRealtimeUncertaintyNanos());
-                }
-
-                loc.put("provider", location.getProvider());
-                final Bundle extras = location.getExtras();
-                if (extras != null) {
-                    loc.put("satelliteNumber", location.getExtras().getInt("satellites"));
-                }
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2) {
-                    loc.put("elapsedRealtimeNanos", (double) location.getElapsedRealtimeNanos());
-
-                    if (location.isFromMockProvider()) {
-                        loc.put("isMock", (double) 1);
-                    }
-                } else {
-                    loc.put("isMock", (double) 0);
-                }
-
-                // Using NMEA Data to get MSL level altitude
-                if (mLastMslAltitude == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
-                    loc.put("altitude", location.getAltitude());
-                } else {
-                    loc.put("altitude", mLastMslAltitude);
-                }
-
-                // A fix without a speed, an error figure or a bearing sends
-                // none: Location returns 0 for each of those when it has
-                // none, and Dart read that 0 as a real reading — a network
-                // fix arrived as "0 m/s with no error", proof of stillness
-                // it never was, and a bearing of due north.
-                if (location.hasSpeed()) {
-                    loc.put("speed", (double) location.getSpeed());
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && location.hasSpeedAccuracy()) {
-                    loc.put("speed_accuracy", (double) location.getSpeedAccuracyMetersPerSecond());
-                }
-                if (location.hasBearing()) {
-                    loc.put("heading", (double) location.getBearing());
-                }
-                loc.put("time", (double) location.getTime());
+                // The leash follows the phone while fixes flow (AutoLNK fork).
+                WakeMonitor.onFix(applicationContext, location);
+                final HashMap<String, Object> loc = toMap(location);
 
                 if (getLocationResult != null) {
                     getLocationResult.success(loc);
@@ -407,6 +378,161 @@ public class FlutterLocation
                     }
                 }
             };
+        }
+    }
+
+    /** One position in the shape that the Dart stream delivers. */
+    private HashMap<String, Object> toMap(Location location) {
+        final HashMap<String, Object> loc = new HashMap<>();
+        loc.put("latitude", location.getLatitude());
+        loc.put("longitude", location.getLongitude());
+        loc.put("accuracy", (double) location.getAccuracy());
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            loc.put("verticalAccuracy", (double) location.getVerticalAccuracyMeters());
+            loc.put("headingAccuracy", (double) location.getBearingAccuracyDegrees());
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            loc.put("elapsedRealtimeUncertaintyNanos", (double) location.getElapsedRealtimeUncertaintyNanos());
+        }
+
+        loc.put("provider", location.getProvider());
+        final Bundle extras = location.getExtras();
+        if (extras != null) {
+            loc.put("satelliteNumber", location.getExtras().getInt("satellites"));
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2) {
+            loc.put("elapsedRealtimeNanos", (double) location.getElapsedRealtimeNanos());
+
+            if (location.isFromMockProvider()) {
+                loc.put("isMock", (double) 1);
+            }
+        } else {
+            loc.put("isMock", (double) 0);
+        }
+
+        // Using NMEA Data to get MSL level altitude
+        if (mLastMslAltitude == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+            loc.put("altitude", location.getAltitude());
+        } else {
+            loc.put("altitude", mLastMslAltitude);
+        }
+
+        // A fix without a speed, an error figure or a bearing sends
+        // none: Location returns 0 for each of those when it has
+        // none, and Dart read that 0 as a real reading — a network
+        // fix arrived as "0 m/s with no error", proof of stillness
+        // it never was, and a bearing of due north.
+        if (location.hasSpeed()) {
+            loc.put("speed", (double) location.getSpeed());
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && location.hasSpeedAccuracy()) {
+            loc.put("speed_accuracy", (double) location.getSpeedAccuracyMetersPerSecond());
+        }
+        if (location.hasBearing()) {
+            loc.put("heading", (double) location.getBearing());
+        }
+        loc.put("time", (double) location.getTime());
+        return loc;
+    }
+
+    /**
+     * Asks for the GPS before Dart listens, and keeps the points for it ({@link #takeEarlyFixes()}).
+     *
+     * <p>The service calls it at a drive signal (AutoLNK fork, 4.23). A headless engine needs
+     * seconds until its Dart side opens the stream, and the request started only then, so the route
+     * of the drive began that much later. These updates end when the request of the stream runs
+     * ({@link #handOverEarlyUpdates()}), when the service leaves the foreground, or after
+     * {@code maxDurationMs}, when nobody came for them. A second call only starts that time again.
+     */
+    void startEarlyUpdates(long maxDurationMs) {
+        if (events != null || mFusedLocationClient == null || !checkPermissions()) {
+            return;
+        }
+        mMainHandler.removeCallbacks(mEarlyEnd);
+        mMainHandler.postDelayed(mEarlyEnd, maxDurationMs);
+        if (mEarlyCallback != null) {
+            return;
+        }
+        mEarlyFixes.clear();
+        mEarlyStartedAt = SystemClock.elapsedRealtime();
+        mEarlyFirstLogged = false;
+        final LocationRequest request = new LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1000L)
+                .setMinUpdateIntervalMillis(1000L)
+                .setMaxUpdateAgeMillis(EARLY_FIX_MAX_AGE_MS)
+                .build();
+        mEarlyCallback = new LocationCallback() {
+            @Override
+            public void onLocationResult(@NotNull LocationResult locationResult) {
+                // A delivery that waited on the looper while the updates ended.
+                if (mEarlyCallback != this) {
+                    return;
+                }
+                for (Location location : locationResult.getLocations()) {
+                    keepEarlyFix(location);
+                }
+            }
+        };
+        try {
+            mFusedLocationClient.requestLocationUpdates(request, mEarlyCallback, Looper.getMainLooper());
+            Log.i(TAG, "A drive signal: updates on, Dart does not listen yet.");
+        } catch (SecurityException e) {
+            Log.w(TAG, "No location permission for the early updates.", e);
+            endEarlyUpdates();
+        }
+    }
+
+    private void keepEarlyFix(Location location) {
+        // The leash follows these points too.
+        WakeMonitor.onFix(applicationContext, location);
+        if (!mEarlyFirstLogged) {
+            mEarlyFirstLogged = true;
+            Log.i(TAG, "First point of the drive start after " + earlyElapsedMs() + " ms, accuracy " + Math.round(location.getAccuracy()) + " m.");
+        }
+        if (mEarlyFixes.size() < EARLY_FIXES_MAX) {
+            mEarlyFixes.add(toMap(location));
+        }
+    }
+
+    private long earlyElapsedMs() {
+        return SystemClock.elapsedRealtime() - mEarlyStartedAt;
+    }
+
+    /**
+     * Hands the early points over, oldest first, and forgets them. The updates go on: what comes
+     * before the stream runs goes out with it.
+     */
+    List<HashMap<String, Object>> takeEarlyFixes() {
+        final List<HashMap<String, Object>> fixes = new ArrayList<>(mEarlyFixes);
+        mEarlyFixes.clear();
+        if (!fixes.isEmpty()) {
+            Log.i(TAG, "Dart takes " + fixes.size() + " early points, " + earlyElapsedMs() + " ms after the drive signal.");
+        }
+        return fixes;
+    }
+
+    /**
+     * The request of the stream runs from here: the points that came after Dart took the early ones
+     * go out, and the early request goes. The receiver never stops between the two.
+     */
+    private void handOverEarlyUpdates() {
+        if (events == null || mEarlyCallback == null) {
+            return;
+        }
+        for (HashMap<String, Object> fix : takeEarlyFixes()) {
+            events.success(fix);
+        }
+        endEarlyUpdates();
+    }
+
+    /** Ends the early updates and forgets their points. Safe to call at any time. */
+    void endEarlyUpdates() {
+        mMainHandler.removeCallbacks(mEarlyEnd);
+        final LocationCallback callback = mEarlyCallback;
+        mEarlyCallback = null;
+        mEarlyFixes.clear();
+        if (callback != null && mFusedLocationClient != null) {
+            mFusedLocationClient.removeLocationUpdates(callback);
         }
     }
 
@@ -604,6 +730,7 @@ public class FlutterLocation
         }
         attachNmeaListener();
         requestLocationUpdates();
+        handOverEarlyUpdates();
     }
 
     /** The main looper on purpose: a headless engine's calls have no other looper to promise. */

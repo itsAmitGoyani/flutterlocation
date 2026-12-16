@@ -168,6 +168,57 @@ void main() {
     Location().setLocationLaunchHandler(null);
   });
 
+  test('the leash exit handler runs on a native exit, and null stops it',
+      () async {
+    var exits = 0;
+    Location().setLocationLaunchHandler(() async {});
+    Location().setLeashExitHandler(() async => exits++);
+    expect(await platformCall('onLeashExit'), 1);
+    expect(exits, 1);
+    Location().setLeashExitHandler(null);
+    // The launch handler keeps the channel.
+    expect(await platformCall('onLeashExit'), 0);
+    expect(exits, 1);
+    Location().setLocationLaunchHandler(null);
+  });
+
+  test('takeEarlyFixes returns the points of the plugin in their order',
+      () async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return <Object?>[
+        <String, Object?>{
+          'latitude': 23.0,
+          'longitude': 72.0,
+          'accuracy': 8.0,
+          'speed': 11.5,
+          'speed_accuracy': 0.6,
+          'time': 1000.0,
+        },
+        // A fix without a speed sends none.
+        <String, Object?>{'latitude': 23.1, 'longitude': 72.1, 'time': 2000.0},
+      ];
+    });
+    final List<LocationData> fixes = await Location().takeEarlyFixes();
+    expect(calls.single.method, 'takeEarlyFixes');
+    expect(fixes.map((fix) => fix.time), <double>[1000, 2000]);
+    expect(fixes.first.latitude, 23.0);
+    expect(fixes.first.speed, 11.5);
+    expect(fixes.first.speedAccuracy, 0.6);
+    expect(fixes.last.speed, isNull);
+  });
+
+  test('takeEarlyFixes is empty with no points and without the plugin',
+      () async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async => null);
+    expect(await Location().takeEarlyFixes(), isEmpty);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, null);
+    expect(await Location().takeEarlyFixes(), isEmpty);
+  });
+
   test('backgroundModeState passes the raw state through', () async {
     answer = 2;
     expect(await Location().backgroundModeState(), 2);

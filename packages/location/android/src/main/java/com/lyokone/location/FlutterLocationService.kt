@@ -686,6 +686,9 @@ class FlutterLocationService : Service(), PluginRegistry.RequestPermissionsResul
     }
 
     private fun leaveForeground() {
+        // Without the service Android gives a background app next to no fix,
+        // and the request would light the location icon.
+        location?.endEarlyUpdates()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
@@ -743,12 +746,18 @@ class FlutterLocationService : Service(), PluginRegistry.RequestPermissionsResul
 
     /**
      * A drive signal: the foreground now, then a Dart consumer. No persisted
-     * wish is needed first: [enableBackgroundMode] persists it.
+     * wish is needed first: [enableBackgroundMode] persists it. The GPS
+     * starts here too (4.23), because Dart needs seconds until it listens:
+     * the points wait for it ([FlutterLocation.startEarlyUpdates]), for the
+     * probe window at most.
      */
     private fun startForDriveNow() {
         if (isForeground) {
             // Dart's own service stays Dart's; an unclaimed one gets more time.
-            if (probeUnclaimed) openProbeWindow()
+            if (probeUnclaimed) {
+                openProbeWindow()
+                location?.startEarlyUpdates(PROBE_WINDOW_MS)
+            }
             scheduleDartCheck(0)
             return
         }
@@ -760,6 +769,7 @@ class FlutterLocationService : Service(), PluginRegistry.RequestPermissionsResul
             return
         }
         openProbeWindow()
+        location?.startEarlyUpdates(PROBE_WINDOW_MS)
         scheduleDartCheck(0)
     }
 

@@ -188,13 +188,16 @@ class Location implements LocationPlatform {
   /// iOS: significant-change monitoring, visits monitoring and a region
   /// "leash" around the phone. The plugin re-arms them by itself on every
   /// launch that had them armed, and on a launch for a location event it
-  /// also starts the ordinary updates before any Dart code runs.
+  /// also starts the ordinary updates before any Dart code runs; their
+  /// points wait for [takeEarlyFixes]. A leash exit while Dart listens runs
+  /// the handler of [setLeashExitHandler].
   ///
   /// Android: a leash geofence, the activity transitions (with the Motion
   /// permission) and a heartbeat alarm every [heartbeatMs] that Doze allows.
   /// A vehicle transition, or a leash exit whose fix proves a speed of
   /// [driveSpeedMps] (the reading less its own error), starts the foreground
-  /// service for a drive. A leash exit, a stop and a parked car take one fix
+  /// service for a drive, and the service takes the points that wait for
+  /// [takeEarlyFixes]. A leash exit, a stop and a parked car take one fix
   /// in a short foreground run first. The run listens until a fix is as
   /// sharp as [fixAccuracyMeters] or about seven seconds passed, and ends
   /// before Android shows its notification ([fixTitle], [fixBody] are its
@@ -205,8 +208,10 @@ class Location implements LocationPlatform {
   /// app update; [restoreServiceAtBoot] false (the drive-only mode) makes it
   /// take one fix instead of restoring the service.
   ///
-  /// [latitude] and [longitude] put the leash on the spot where the app goes
-  /// to sleep. Returns false without the background location grant. iOS
+  /// [latitude] and [longitude] put the leash on the spot where the phone
+  /// rests. Its radius is 100 m on both platforms, so send a sharp position:
+  /// with a coarse one the phone can stand near the edge, or outside.
+  /// Returns false without the background location grant. iOS
   /// arms without the leash under approximate location (region monitoring
   /// needs precise location) and still returns true.
   Future<bool> setRelaunchMonitoring({
@@ -242,6 +247,7 @@ class Location implements LocationPlatform {
   static Future<void> Function()? _locationLaunchHandler;
   static Future<void> Function()? _backgroundRefreshHandler;
   static Future<void> Function()? _authorizationChangeHandler;
+  static Future<void> Function()? _leashExitHandler;
 
   /// Android only. Makes this engine's Dart side the one that takes the
   /// system wakes: `kind` is `drive`, `leash`, `activity`, `heartbeat`,
@@ -320,6 +326,41 @@ class Location implements LocationPlatform {
     _syncPlatformCallHandler();
   }
 
+  /// iOS only (4.23). Runs [handler] at a leash exit while this Dart side
+  /// listens to [onLocationChanged], the app is in the background and no
+  /// position came in the last seconds. iOS pauses a backgrounded app whose
+  /// stream runs at a low accuracy with a distance filter; the exit wakes it.
+  /// The plugin started the updates again and sent the position that iOS had
+  /// before it runs the handler, which asks for the accuracy that a move
+  /// needs ([changeSettings]). Null stops listening.
+  void setLeashExitHandler(Future<void> Function()? handler) {
+    _leashExitHandler = handler;
+    _syncPlatformCallHandler();
+  }
+
+  /// The positions that the plugin took by itself before this Dart side
+  /// listened (4.23), oldest first, as [onLocationChanged] would deliver
+  /// them. The plugin forgets them with this call.
+  ///
+  /// iOS takes them from a relaunch or a wake for a location event on, for 90
+  /// seconds at most. Android takes them from a drive signal on, for three
+  /// minutes at most. Call this just before the first listener of
+  /// [onLocationChanged]: the updates go on, and what comes between the two
+  /// goes out with the stream. Empty when nothing waits, and on a platform
+  /// without the plugin.
+  Future<List<LocationData>> takeEarlyFixes() async {
+    try {
+      final List<Object?>? raw =
+          await _forkChannel.invokeMethod<List<Object?>>('takeEarlyFixes');
+      return <LocationData>[
+        for (final Object? fix in raw ?? const <Object?>[])
+          if (fix is Map) LocationData.fromMap(Map<String, dynamic>.from(fix)),
+      ];
+    } on MissingPluginException {
+      return const <LocationData>[];
+    }
+  }
+
   /// The earliest delay iOS gets for the next background refresh run.
   static const Duration kRefreshInterval = Duration(minutes: 10);
 
@@ -327,7 +368,8 @@ class Location implements LocationPlatform {
     final bool any = _wakeHandler != null ||
         _locationLaunchHandler != null ||
         _backgroundRefreshHandler != null ||
-        _authorizationChangeHandler != null;
+        _authorizationChangeHandler != null ||
+        _leashExitHandler != null;
     _forkChannel.setMethodCallHandler(any ? _onPlatformCall : null);
   }
 
@@ -361,6 +403,13 @@ class Location implements LocationPlatform {
         return 1;
       case 'onAuthorizationChanged':
         final Future<void> Function()? handler = _authorizationChangeHandler;
+        if (handler == null) {
+          return 0;
+        }
+        await handler();
+        return 1;
+      case 'onLeashExit':
+        final Future<void> Function()? handler = _leashExitHandler;
         if (handler == null) {
           return 0;
         }

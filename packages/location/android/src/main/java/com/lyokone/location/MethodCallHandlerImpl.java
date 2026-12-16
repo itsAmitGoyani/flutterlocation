@@ -188,6 +188,9 @@ final class MethodCallHandlerImpl implements MethodCallHandler {
             case "serviceEnabled":
                 onServiceEnabled(result);
                 break;
+            case "takeEarlyFixes":
+                result.success(location.takeEarlyFixes());
+                break;
             case "requestService":
                 location.requestService(result);
                 break;

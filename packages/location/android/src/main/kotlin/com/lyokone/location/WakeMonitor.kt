@@ -69,9 +69,16 @@ internal object WakeMonitor {
 
     private const val LEASH_ID = "lyokone.location.leash"
 
-    /** Region monitoring is reliable from about 100 m. The iOS leash uses the same numbers. */
-    private const val LEASH_RADIUS_M = 150f
-    private const val LEASH_RECENTRE_M = 75f
+    /**
+     * The smallest radius that region monitoring reports reliably (4.23; it
+     * was 150 m): a drive is recorded from the exit on, so each metre here is
+     * a metre of its route that is not recorded. The iOS leash uses the same
+     * numbers.
+     */
+    private const val LEASH_RADIUS_M = 100f
+
+    /** A delivered fix moves the leash when it lies this far from the centre beyond its own error ([onFix]). */
+    private const val LEASH_RECENTRE_M = 50f
 
     /**
      * The coarsest fix the leash moves to. A centre as coarse as the radius
@@ -332,7 +339,9 @@ internal object WakeMonitor {
         if (centre != null) {
             val distance = FloatArray(1)
             Location.distanceBetween(centre.first, centre.second, location.latitude, location.longitude, distance)
-            if (distance[0] < LEASH_RECENTRE_M) return
+            // Only a move that the fix can prove: at rest the positions
+            // wander by their own error, and the centre would wander along.
+            if (distance[0] - location.accuracy < LEASH_RECENTRE_M) return
         }
         setLeash(context, location.latitude, location.longitude)
     }
