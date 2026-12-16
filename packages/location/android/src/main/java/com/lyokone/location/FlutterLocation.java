@@ -54,6 +54,9 @@ public class FlutterLocation
     private static final int REQUEST_PERMISSIONS_REQUEST_CODE = 34;
     private static final int REQUEST_CHECK_SETTINGS = 0x1;
 
+    /** Whether this process showed the dialog of {@link #offerSettingsDialog}. Main thread. */
+    private static boolean sSettingsDialogShown;
+
     private static final int GPS_ENABLE_REQUEST = 0x1001;
 
     public FusedLocationProviderClient mFusedLocationClient;
@@ -274,18 +277,6 @@ public class FlutterLocation
                     this.requestServiceResult.success(0);
                 }
                 this.requestServiceResult = null;
-                return true;
-            case REQUEST_CHECK_SETTINGS:
-                if (this.result == null) {
-                    return false;
-                }
-                if (resultCode == Activity.RESULT_OK) {
-                    startRequestingLocation();
-                    return true;
-                }
-
-                this.result.error("SERVICE_STATUS_DISABLED", "Failed to get location. Location services disabled", null);
-                this.result = null;
                 return true;
             default:
                 return false;
@@ -691,20 +682,10 @@ public class FlutterLocation
                         ResolvableApiException rae = (ResolvableApiException) e;
                         int statusCode = rae.getStatusCode();
                         if (statusCode == LocationSettingsStatusCodes.RESOLUTION_REQUIRED) {
-                            final Activity activity = this.activity;
-                            if (activity == null) {
-                                // Nothing can show the dialog. Ask anyway: whatever the
-                                // settings allow is delivered.
-                                startUpdatesForConsumer();
-                                return;
-                            }
-                            try {
-                                // Show the dialog by calling startResolutionForResult(), and check the
-                                // result in onActivityResult().
-                                rae.startResolutionForResult(activity, REQUEST_CHECK_SETTINGS);
-                            } catch (IntentSender.SendIntentException sie) {
-                                Log.i(TAG, "PendingIntent unable to execute request.");
-                            }
+                            // Ask anyway: whatever the settings allow is delivered, also while the
+                            // dialog is open and after a "No thanks".
+                            startUpdatesForConsumer();
+                            offerSettingsDialog(rae);
                         }
                     } else {
                         ApiException ae = (ApiException) e;
@@ -717,6 +698,27 @@ public class FlutterLocation
                         }
                     }
                 });
+    }
+
+    /**
+     * Shows Google's settings dialog ("Location Accuracy"), at most once in a process and only over
+     * the app (AutoLNK fork, 4.24). Nothing waits for its answer: the updates run already.
+     *
+     * <p>Upstream showed it for each request and started no updates. The dialog pauses the app, and
+     * the app asks for the location again when it comes back, so each "No thanks" opened the next
+     * dialog. A phone with Location Accuracy off got no position while the app was open.
+     */
+    private void offerSettingsDialog(ResolvableApiException resolution) {
+        final Activity activity = this.activity;
+        if (sSettingsDialogShown || !hasConsumer() || activity == null || !activity.hasWindowFocus()) {
+            return;
+        }
+        try {
+            resolution.startResolutionForResult(activity, REQUEST_CHECK_SETTINGS);
+            sSettingsDialogShown = true;
+        } catch (IntentSender.SendIntentException e) {
+            Log.i(TAG, "PendingIntent unable to execute request.");
+        }
     }
 
     /**
